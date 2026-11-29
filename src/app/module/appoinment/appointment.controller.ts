@@ -6,7 +6,9 @@ import { AppointmentService } from "./appointment.service";
 
 const bookAppointment = catchAsync(async(req: Request, res: Response)=>{
 
-  const result = await AppointmentService.bookAppointment()
+  const payload = req.body;
+  const user = req.user!;
+  const result = await AppointmentService.bookAppointment(payload, user)
 
   
     
@@ -17,12 +19,30 @@ const bookAppointment = catchAsync(async(req: Request, res: Response)=>{
         data : result
     })
 })
+const payAppointment = catchAsync(async(req: Request, res: Response)=>{
+
+  const payload = req.body;
+  const user = req.user!;
+  const result = await AppointmentService.payAppointment(payload, user)
+
+  
+    
+    sendResponse(res,{
+        statusCode : httpStatus.OK,
+        success : true,
+        message : "Appointment Payment  Successfully",
+        data : result
+    })
+})
+
+
+
 const bookAppointmentCallback = catchAsync(async(req: Request, res: Response)=>{
 
     
-  const {executedPaymentResult, redirectUrl} = await AppointmentService.bookAppointmentPaymentCallback(req.query)
+  const { redirectUrl} = await AppointmentService.bookAppointmentPaymentCallback(req.query)
   
-  console.log(executedPaymentResult)
+  
 
   res.redirect(redirectUrl)
     
@@ -30,7 +50,26 @@ const bookAppointmentCallback = catchAsync(async(req: Request, res: Response)=>{
 })
 
 
+const cancelAppointment = catchAsync(async(req: Request, res: Response)=>{
+
+  const payload = req.body;
+  
+  const result = await AppointmentService.cancelAppointment(payload )
+
+  
+    
+    sendResponse(res,{
+        statusCode : httpStatus.OK,
+        success : true,
+        message : "Appointment Canceled Successfully",
+        data : result
+    })
+})
+
+
 export const AppointmentController = {
     bookAppointment,
-    bookAppointmentCallback
+    payAppointment,
+    bookAppointmentCallback,
+    cancelAppointment
 }
