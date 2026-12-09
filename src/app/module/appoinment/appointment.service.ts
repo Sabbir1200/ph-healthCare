@@ -1,3 +1,4 @@
+import httpStatus from "http-status";
 import {
   AppointmentStatus,
   PaymentStatus,
@@ -6,6 +7,7 @@ import config from "../../config";
 import { getBkashIdToken } from "../../lib/bkash";
 import { prisma } from "../../lib/prisma";
 import { RequestUser } from "../../middleware/checkAuth";
+import { AppError } from "../../utils/AppError";
 
 const bookAppointment = async (payload: any, user: RequestUser) => {
   // Implementation for booking an appointment
@@ -20,7 +22,7 @@ const bookAppointment = async (payload: any, user: RequestUser) => {
     const bkashIdToken = await getBkashIdToken();
 
     if (!bkashIdToken) {
-      throw new Error("Bkash id token not found ");
+      throw new AppError(httpStatus.BAD_GATEWAY, "Bkash id token not found");
     }
 
     const bkashCreatePaymentResponse = await fetch(
@@ -79,10 +81,10 @@ const payAppointment = async (payload: any, user: RequestUser) => {
     },
   });
   if (!existingAppointment) {
-    throw new Error("Appointment not found");
+    throw new AppError(httpStatus.NOT_FOUND, "Appointment not found");
   }
   if (existingAppointment.status !== AppointmentStatus.PENDING) {
-    throw new Error("Appointment is not pending");
+    throw new AppError(httpStatus.BAD_REQUEST, "Appointment is not pending");
   }
   // if(existingAppointment.status === AppointmentStatus.CANCELLED || existingAppointment.status === AppointmentStatus.ONGOING  || existingAppointment.status === AppointmentStatus.COMPLETED) {
   //   throw new Error(`Appointment is already ${existingAppointment.status.toLowerCase()}`);
@@ -91,7 +93,7 @@ const payAppointment = async (payload: any, user: RequestUser) => {
   const bkashIdToken = await getBkashIdToken();
 
   if (!bkashIdToken) {
-    throw new Error("Bkash id token not found ");
+    throw new AppError(httpStatus.BAD_GATEWAY, "Bkash id token not found");
   }
 
   const bkashCreatePaymentResponse = await fetch(
@@ -144,16 +146,16 @@ const bookAppointmentPaymentCallback = async (
   const transactionResult = await prisma.$transaction(async (tx) => {
     const paymentID = query.paymentID as string;
     if (!paymentID) {
-      throw new Error("Payment ID not found in the callback query");
+      throw new AppError(httpStatus.BAD_REQUEST, "Payment ID not found in the callback query");
     }
     const status = query.status as string;
     if (!status) {
-      throw new Error("Payment status not found in the callback query");
+      throw new AppError(httpStatus.BAD_REQUEST, "Payment status not found in the callback query");
     }
 
     const bkashIdToken = await getBkashIdToken();
     if (!bkashIdToken) {
-      throw new Error("Bkash id token not found ");
+      throw new AppError(httpStatus.BAD_GATEWAY, "Bkash id token not found");
     }
 
     const executedPaymentResponse = await fetch(
@@ -249,18 +251,20 @@ const cancelAppointment = async (payload: any) => {
     },
   });
   if (!existingAppointment) {
-    throw new Error("Appointment not found");
+    throw new AppError(httpStatus.NOT_FOUND, "Appointment not found");
   }
   if (
     existingAppointment.status === AppointmentStatus.ONGOING ||
     existingAppointment.status === AppointmentStatus.COMPLETED
   ) {
-    throw new Error(
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
       `Appointment is already ${existingAppointment.status.toLowerCase()}`,
     );
   }
   if (existingAppointment.status === AppointmentStatus.CANCELLED) {
-    throw new Error(
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
       `Appointment is already ${existingAppointment.status.toLowerCase()}`,
     );
   }
@@ -277,7 +281,7 @@ const cancelAppointment = async (payload: any) => {
   const bkashIdToken = await getBkashIdToken();
 
   if (!bkashIdToken) {
-    throw new Error("Bkash id token not found ");
+    throw new AppError(httpStatus.BAD_GATEWAY, "Bkash id token not found");
   }
 
   const bkashRefundPaymentResponse = await fetch(

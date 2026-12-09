@@ -29,10 +29,17 @@ enum AppointmentStatus {
   CANCELLED
   COMPLETED
 }
+
 enum PaymentStatus {
   UNPAID
   PAID
   FAILED
   CANCELED
   REFUNDED
+}
+
+enum DoctorVerificationStatus {
+  PENDING
+  VERIFIED
+  REJECTED
 }
