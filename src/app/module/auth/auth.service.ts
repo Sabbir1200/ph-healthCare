@@ -2,8 +2,11 @@
 
 import crypto from "node:crypto";
 import bcrypt from "bcryptjs";
+import ejs from "ejs";
 import type { TokenPayload } from "google-auth-library";
+import httpStatus from "http-status";
 import type { JwtPayload, SignOptions } from "jsonwebtoken";
+import path from "path";
 import {
 	AuthProvider,
 	Role,
@@ -11,7 +14,10 @@ import {
 } from "../../../generated/prisma/enums";
 import config from "../../config";
 import { googleClient } from "../../lib/googleAuth";
+import { transporter } from "../../lib/nodemailer";
 import { prisma } from "../../lib/prisma";
+import { redisClient } from "../../lib/redis";
+import { AppError } from "../../utils/AppError";
 import { jwtUtils } from "../../utils/jwt";
 import type {
 	IForgotPasswordPayload,
@@ -22,12 +28,6 @@ import type {
 	IResetPasswordPayload,
 	IVerifyEmailPayload,
 } from "./auth.interface";
-import { redisClient } from "../../lib/redis";
-import { transporter } from "../../lib/nodemailer";
-import ejs from "ejs";
-import path from "path";
-import { AppError } from "../../utils/AppError";
-import httpStatus from "http-status";
 
 const registerPatient = async (payload: IRegisterPatientPayload) => {
 	const { name, password, patient: patientData } = payload;
@@ -38,54 +38,62 @@ const registerPatient = async (payload: IRegisterPatientPayload) => {
 	});
 
 	if (isUserExists) {
-		throw new AppError(httpStatus.CONFLICT, "User with this email already exists");
+		throw new AppError(
+			httpStatus.CONFLICT,
+			"User with this email already exists",
+		);
 	}
 
-	const hashedPassword = await bcrypt.hash(password, Number(config.bcrypt_salt_rounds));
+	const hashedPassword = await bcrypt.hash(
+		password,
+		Number(config.bcrypt_salt_rounds),
+	);
 
-
-
-	
 	const otpValue = crypto.randomInt(100000, 1000000).toString();
 
-  const otpKey = `patient-registration-otp:${email}`
-  
+	const otpKey = `patient-registration-otp:${email}`;
 
-  const expirationSeconds = 5 * 60;
-  await redisClient.set(otpKey, otpValue,{
-    expiration : {
-      type : "EX",
-      value : expirationSeconds
-    }
-  })
-  const redisUserDataPayload = {
+	const expirationSeconds = 5 * 60;
+	await redisClient.set(otpKey, otpValue, {
+		expiration: {
+			type: "EX",
+			value: expirationSeconds,
+		},
+	});
+	const redisUserDataPayload = {
 		name,
 		email,
-		password : hashedPassword,
-		patient : patientData
-	}
-  const patientRegistrationKey = `patient-registration-data:${email}`
+		password: hashedPassword,
+		patient: patientData,
+	};
+	const patientRegistrationKey = `patient-registration-data:${email}`;
 
-  await redisClient.set(patientRegistrationKey, JSON.stringify(redisUserDataPayload),{
-    expiration : {
-      type : "EX",
-      value : expirationSeconds
-    }
-  })
+	await redisClient.set(
+		patientRegistrationKey,
+		JSON.stringify(redisUserDataPayload),
+		{
+			expiration: {
+				type: "EX",
+				value: expirationSeconds,
+			},
+		},
+	);
 
+	const template = path.join(
+		process.cwd(),
+		"src/app/templates/registration-user-otp.ejs",
+	);
+	const html = await ejs.renderFile(template, {
+		OTP: otpValue,
+	});
 
-   const template = path.join(process.cwd(), "src/app/templates/registration-user-otp.ejs")
-  const html = await ejs.renderFile(template, {
-    OTP : otpValue
-  })
-    
-await transporter.sendMail({
-  from: config.email_sender,
-  to: email,
-  subject: "Email Verification",
-  html 
-});
-  /** 
+	await transporter.sendMail({
+		from: config.email_sender,
+		to: email,
+		subject: "Email Verification",
+		html,
+	});
+	/** 
    * 	const createdUser = await prisma.user.create({
 		data: {
 			name,
@@ -131,15 +139,9 @@ await transporter.sendMail({
    * 
    * 
   */
-  
- 
- 
-  
-
 };
 
-const verifyPatientEmail = async(payload : IVerifyEmailPayload)=>{
-
+const verifyPatientEmail = async (payload: IVerifyEmailPayload) => {
 	const otp = payload.otp;
 	const email = payload.email.trim().toLowerCase();
 
@@ -147,47 +149,48 @@ const verifyPatientEmail = async(payload : IVerifyEmailPayload)=>{
 		where: { email },
 	});
 
-	
 	if (isUserExist?.status === "BLOCKED") {
 		throw new AppError(httpStatus.FORBIDDEN, "User is Blocked");
 	}
-  if(isUserExist?.emailVerified){
-    throw new AppError(httpStatus.BAD_REQUEST, "Email already verified");
-  }
+	if (isUserExist?.emailVerified) {
+		throw new AppError(httpStatus.BAD_REQUEST, "Email already verified");
+	}
 	if (isUserExist?.isDeleted || isUserExist?.status === "DELETED") {
 		throw new AppError(httpStatus.FORBIDDEN, "User is Deleted");
 	}
 
-	const otpKey = `patient-registration-otp:${email}`
+	const otpKey = `patient-registration-otp:${email}`;
 
-  const redisOtp = await redisClient.get(otpKey);
+	const redisOtp = await redisClient.get(otpKey);
 
-  if(!redisOtp){
-    throw new AppError(httpStatus.BAD_REQUEST, "Invalid OTP")
-  }
-  if(redisOtp !== otp){
-    throw new AppError(httpStatus.BAD_REQUEST, "OTP Does not match")
-  }
-  await redisClient.del(otpKey);
-  const patientRegistrationKey = `patient-registration-data:${email}`
-  const redisPatientData = await redisClient.get(patientRegistrationKey);
-  if(!redisPatientData){
-	throw new AppError(httpStatus.NOT_FOUND, "Patient Doesn't Exist")
-  }
-  const patientPayload : IRegisterPatientPayload = JSON.parse(redisPatientData);
+	if (!redisOtp) {
+		throw new AppError(httpStatus.BAD_REQUEST, "Invalid OTP");
+	}
+	if (redisOtp !== otp) {
+		throw new AppError(httpStatus.BAD_REQUEST, "OTP Does not match");
+	}
+	await redisClient.del(otpKey);
+	const patientRegistrationKey = `patient-registration-data:${email}`;
+	const redisPatientData = await redisClient.get(patientRegistrationKey);
+	if (!redisPatientData) {
+		throw new AppError(httpStatus.NOT_FOUND, "Patient Doesn't Exist");
+	}
+	const patientPayload: IRegisterPatientPayload = JSON.parse(redisPatientData);
 
-    
-   	const createdUser = await prisma.user.create({
+	const createdUser = await prisma.user.create({
 		data: {
-			name : patientPayload.name,
-			email : patientPayload.email,
+			name: patientPayload.name,
+			email: patientPayload.email,
 			password: patientPayload.password,
 			role: Role.PATIENT,
 			status: UserStatus.ACTIVE,
 			emailVerified: true,
 			patient: {
-				create: { name : patientPayload.name,
-			email : patientPayload.email, contactNumber: patientPayload.patient.contactNumber || "" },
+				create: {
+					name: patientPayload.name,
+					email: patientPayload.email,
+					contactNumber: patientPayload.patient.contactNumber || "",
+				},
 			},
 		},
 		omit: { password: true },
@@ -195,17 +198,20 @@ const verifyPatientEmail = async(payload : IVerifyEmailPayload)=>{
 	});
 
 	await redisClient.del(patientRegistrationKey);
-	const template = path.join(process.cwd(), "src/app/templates/patient-welcome-email.ejs")
-  const html = await ejs.renderFile(template, {
-    name : patientPayload.name
-  })
-    
-await transporter.sendMail({
-  from: config.email_sender,
-  to: email,
-  subject: "Welcome to PH-Health Care",
-  html 
-});
+	const template = path.join(
+		process.cwd(),
+		"src/app/templates/patient-welcome-email.ejs",
+	);
+	const html = await ejs.renderFile(template, {
+		name: patientPayload.name,
+	});
+
+	await transporter.sendMail({
+		from: config.email_sender,
+		to: email,
+		subject: "Welcome to PH-Health Care",
+		html,
+	});
 
 	const { patient, ...user } = createdUser;
 	const jwtPayload = {
@@ -233,10 +239,7 @@ await transporter.sendMail({
 		accessToken,
 		refreshToken,
 	};
-   
-  
- 
-}
+};
 
 const loginUser = async (payload: ILoginUserPayload) => {
 	const { password } = payload;
@@ -247,7 +250,7 @@ const loginUser = async (payload: ILoginUserPayload) => {
 	});
 
 	if (!user) {
-		throw new AppError(httpStatus.NOT_FOUND, "User not found")
+		throw new AppError(httpStatus.NOT_FOUND, "User not found");
 	}
 
 	if (user.status === UserStatus.BLOCKED) {
@@ -341,7 +344,10 @@ const refreshToken = async (token: string) => {
 	});
 
 	if (!user || user.isDeleted || user.status !== UserStatus.ACTIVE) {
-		throw new AppError(httpStatus.UNAUTHORIZED, "User is inactive or not found");
+		throw new AppError(
+			httpStatus.UNAUTHORIZED,
+			"User is inactive or not found",
+		);
 	}
 
 	const jwtPayload = {
@@ -379,16 +385,25 @@ const googleLogin = async (payload: IGoogleLoginPayload) => {
 		googleIdTokenPayload = ticket.getPayload();
 	} catch (error) {
 		console.log("Google ID Token Verification Failed", error);
-		throw new AppError(httpStatus.UNAUTHORIZED, "Invalid Or Expired Google Id Token");
+		throw new AppError(
+			httpStatus.UNAUTHORIZED,
+			"Invalid Or Expired Google Id Token",
+		);
 	}
 	if (!googleIdTokenPayload) {
-		throw new AppError(httpStatus.UNAUTHORIZED, "Invalid Or Expired Google Id Token");
+		throw new AppError(
+			httpStatus.UNAUTHORIZED,
+			"Invalid Or Expired Google Id Token",
+		);
 	}
 	if (!googleIdTokenPayload.email) {
 		throw new AppError(httpStatus.BAD_REQUEST, "Google Email Not Found");
 	}
 	if (!googleIdTokenPayload.name) {
-		throw new AppError(httpStatus.BAD_REQUEST, "Google Email user Name Not Found");
+		throw new AppError(
+			httpStatus.BAD_REQUEST,
+			"Google Email user Name Not Found",
+		);
 	}
 	const ifPatientExistWithGoogleAuth = await prisma.user.findUnique({
 		where: {
@@ -448,17 +463,20 @@ const googleLogin = async (payload: IGoogleLoginPayload) => {
 				},
 			});
 
-			const template = path.join(process.cwd(), "src/app/templates/patient-welcome-email.ejs")
-  const html = await ejs.renderFile(template, {
-    name : user.name
-  })
-    
-await transporter.sendMail({
-  from: config.email_sender,
-  to: user.email,
-  subject: "Welcome to PH-Health Care",
-  html 
-});
+			const template = path.join(
+				process.cwd(),
+				"src/app/templates/patient-welcome-email.ejs",
+			);
+			const html = await ejs.renderFile(template, {
+				name: user.name,
+			});
+
+			await transporter.sendMail({
+				from: config.email_sender,
+				to: user.email,
+				subject: "Welcome to PH-Health Care",
+				html,
+			});
 		}
 	}
 
@@ -511,9 +529,9 @@ const forgotPassword = async (payload: IForgotPasswordPayload) => {
 	if (isUserExist.status === "BLOCKED") {
 		throw new AppError(httpStatus.FORBIDDEN, "User is Blocked");
 	}
-  if(!isUserExist.emailVerified){
-    throw new AppError(httpStatus.BAD_REQUEST, "User Email is not verified");
-  }
+	if (!isUserExist.emailVerified) {
+		throw new AppError(httpStatus.BAD_REQUEST, "User Email is not verified");
+	}
 	if (isUserExist.isDeleted || isUserExist.status === "DELETED") {
 		throw new AppError(httpStatus.FORBIDDEN, "User is Deleted");
 	}
@@ -526,29 +544,31 @@ const forgotPassword = async (payload: IForgotPasswordPayload) => {
 
 	const otp = crypto.randomInt(100000, 1000000).toString();
 
-  const key = `forgot-password-otp:${isUserExist.email}`
-  await redisClient.set(key, otp,{
-    expiration : {
-      type : "EX",
-      value : 5 * 60
-    }
-  })
-   
-  const template = path.join(process.cwd(), "src/app/templates/forgot-password.ejs")
-  const html = await ejs.renderFile(template, {
-    OTP : otp
-  })
-    
-await transporter.sendMail({
-  from: config.email_sender,
-  to: isUserExist.email,
-  subject: "Reset Your Password - Healthcare",
-  html 
-});
+	const key = `forgot-password-otp:${isUserExist.email}`;
+	await redisClient.set(key, otp, {
+		expiration: {
+			type: "EX",
+			value: 5 * 60,
+		},
+	});
 
+	const template = path.join(
+		process.cwd(),
+		"src/app/templates/forgot-password.ejs",
+	);
+	const html = await ejs.renderFile(template, {
+		OTP: otp,
+	});
+
+	await transporter.sendMail({
+		from: config.email_sender,
+		to: isUserExist.email,
+		subject: "Reset Your Password - Healthcare",
+		html,
+	});
 };
 const resetPassword = async (payload: IResetPasswordPayload) => {
-  const { email, otp , newPassword } = payload;
+	const { email, otp, newPassword } = payload;
 
 	const isUserExist = await prisma.user.findUnique({
 		where: {
@@ -562,9 +582,9 @@ const resetPassword = async (payload: IResetPasswordPayload) => {
 	if (isUserExist.status === "BLOCKED") {
 		throw new AppError(httpStatus.FORBIDDEN, "User is Blocked");
 	}
-  if(!isUserExist.emailVerified){
-    throw new AppError(httpStatus.BAD_REQUEST, "User Email is not verified");
-  }
+	if (!isUserExist.emailVerified) {
+		throw new AppError(httpStatus.BAD_REQUEST, "User Email is not verified");
+	}
 	if (isUserExist.isDeleted || isUserExist.status === "DELETED") {
 		throw new AppError(httpStatus.FORBIDDEN, "User is Deleted");
 	}
@@ -574,35 +594,36 @@ const resetPassword = async (payload: IResetPasswordPayload) => {
 			"User has account with Google. Try to login with Google",
 		);
 	}
-  const key = `forgot-password-otp:${isUserExist.email}`
+	const key = `forgot-password-otp:${isUserExist.email}`;
 
-  const redisOtp = await redisClient.get(key);
+	const redisOtp = await redisClient.get(key);
 
-  if(!redisOtp){
-    throw new AppError(httpStatus.BAD_REQUEST, "Invalid OTP")
-  }
-  if(redisOtp !== otp){
-    throw new AppError(httpStatus.BAD_REQUEST, "OTP Does not match")
-  }
+	if (!redisOtp) {
+		throw new AppError(httpStatus.BAD_REQUEST, "Invalid OTP");
+	}
+	if (redisOtp !== otp) {
+		throw new AppError(httpStatus.BAD_REQUEST, "OTP Does not match");
+	}
 
-  const hashedNewPassword = await bcrypt.hash(newPassword, Number(config.bcrypt_salt_rounds));
+	const hashedNewPassword = await bcrypt.hash(
+		newPassword,
+		Number(config.bcrypt_salt_rounds),
+	);
 
-   await prisma.user.update({
-    where : {
-      email : isUserExist.email
-    },
-    data : {
-      password : hashedNewPassword
-    }
-  })
+	await prisma.user.update({
+		where: {
+			email: isUserExist.email,
+		},
+		data: {
+			password: hashedNewPassword,
+		},
+	});
 
-
-  
-await transporter.sendMail({
-  from: config.email_sender,
-  to: isUserExist.email,
-  subject: "Your Password Has Been Changed Successfully",
-  html: `
+	await transporter.sendMail({
+		from: config.email_sender,
+		to: isUserExist.email,
+		subject: "Your Password Has Been Changed Successfully",
+		html: `
     <!DOCTYPE html>
     <html lang="en">
     <head>
@@ -718,12 +739,9 @@ await transporter.sendMail({
     </body>
     </html>
   `,
-});
+	});
 
-
-    await redisClient.del([key])
-
-
+	await redisClient.del([key]);
 };
 
 export const AuthService = {

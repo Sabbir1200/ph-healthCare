@@ -145,18 +145,16 @@ export const seedTesterDoctor = async () => {
 				role: Role.DOCTOR,
 				needPasswordChange: false,
 				emailVerified: true,
-				doctor : {
+				doctor: {
 					create: {
 						email,
 						name,
 						experienceYears: 5,
 						licenseNumber: "1234567890",
 						qualifications: "MBBS, FCPS",
-						specialization: "General Medicine"
-						
-
-					}
-				}
+						specialization: "General Medicine",
+					},
+				},
 			},
 		});
 

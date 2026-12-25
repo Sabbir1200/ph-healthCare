@@ -33,7 +33,7 @@ router.post(
 );
 router.post(
 	"/verify-email",
-	
+
 	validateRequest(UserValidation.PatientEmailVerifyZodSchema),
 
 	AuthController.verifyPatientEmail,

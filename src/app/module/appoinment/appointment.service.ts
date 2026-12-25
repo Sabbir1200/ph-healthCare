@@ -1,333 +1,858 @@
+import { addMinutes, isBefore, isSameDay, subHours } from "date-fns";
 import httpStatus from "http-status";
+import PDFDocument from "pdfkit";
 import {
-  AppointmentStatus,
-  PaymentStatus,
+	AppointmentStatus,
+	PaymentStatus,
+	Role,
+	ScheduleStatus,
 } from "../../../generated/prisma/enums";
+import type { AppointmentWhereInput } from "../../../generated/prisma/models";
 import config from "../../config";
+import type { IQuery } from "../../interfaces";
 import { getBkashIdToken } from "../../lib/bkash";
+import { transporter } from "../../lib/nodemailer";
 import { prisma } from "../../lib/prisma";
-import { RequestUser } from "../../middleware/checkAuth";
+import type { RequestUser } from "../../middleware/checkAuth";
 import { AppError } from "../../utils/AppError";
+import type {
+	IBookAppointmentPayload,
+	ICancelAppointmentPayload,
+	IPayAppointmentPayload,
+	IUpdateAppointmentStatusPayload,
+} from "./appointment.interface";
 
-const bookAppointment = async (payload: any, user: RequestUser) => {
-  // Implementation for booking an appointment
+const bookAppointment = async (
+	payload: IBookAppointmentPayload,
+	user: RequestUser,
+) => {
+	// Implementation for booking an appointment
 
-  const transactionResult = await prisma.$transaction(async (tx) => {
-    const appointment = await tx.appointment.create({
-      data: {
-        status: AppointmentStatus.PENDING,
-      },
-    });
+	const transactionResult = await prisma.$transaction(async (tx) => {
+		const patient = await prisma.patient.findUnique({
+			where: { userId: user.userId },
+		});
+		if (!patient) {
+			throw new AppError(httpStatus.NOT_FOUND, "Patient Profile Not Found");
+		}
 
-    const bkashIdToken = await getBkashIdToken();
+		const schedule = await prisma.schedule.findUnique({
+			where: { id: payload.scheduleId },
+			include: { doctor: true },
+		});
+		if (!schedule || schedule.isDeleted) {
+			throw new AppError(httpStatus.NOT_FOUND, "Schedule Not Found");
+		}
 
-    if (!bkashIdToken) {
-      throw new AppError(httpStatus.BAD_GATEWAY, "Bkash id token not found");
-    }
+		if (schedule.status === ScheduleStatus.DRAFT) {
+			throw new AppError(
+				httpStatus.BAD_REQUEST,
+				"This Schedule is not published yet",
+			);
+		}
 
-    const bkashCreatePaymentResponse = await fetch(
-      `${config.bkash_base_url}/tokenized/checkout/create`,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Accept: "application/json",
-          Authorization: bkashIdToken,
-          "X-App-key": config.bkash_app_key,
-        },
-        body: JSON.stringify({
-          agreementID: "TokenizedMerchant01L3IKB6H1565072174986",
-          mode: "0011",
-          payerReference: user.email,
-          callbackURL: `${config.bkash_callback_url}/appointment/book-appointment/payment/callback`,
-          merchantAssociationInfo: "MI05MID54RF09123456One",
-          amount: "1200",
-          currency: "BDT",
-          intent: "sale",
-          merchantInvoiceNumber: appointment.id, // appointment id
-        }),
-      },
-    );
-    const bkashCreatePaymentResult = await bkashCreatePaymentResponse.json();
+		const now = new Date();
 
-    // payment model create
+		if (!isBefore(now, schedule.startDateTime)) {
+			throw new AppError(
+				httpStatus.BAD_REQUEST,
+				"This Schedule is already expired",
+			);
+		}
 
-    await tx.payment.create({
-      data: {
-        merchantInvoiceNumber: bkashCreatePaymentResult.merchantInvoiceNumber,
-        appointmentId: appointment.id,
-        amount: "1200",
-        gatewayResponse: bkashCreatePaymentResult,
-        bkashPaymentId: bkashCreatePaymentResult.paymentID,
-        payerReference: user.email,
-      },
-    });
+		if (!isSameDay(schedule.startDateTime, now)) {
+			throw new AppError(
+				httpStatus.BAD_REQUEST,
+				"This Schedule is not available for booking today",
+			);
+		}
 
-    console.log({ bkashCreatePaymentResult });
+		const existingAppointment = await prisma.appointment.findFirst({
+			where: {
+				patientId: patient.id,
+				scheduleId: schedule.id,
+				status: {
+					not: AppointmentStatus.CANCELLED,
+				},
+			},
+		});
 
-    return {
-      paymentUrl: bkashCreatePaymentResult.bkashURL,
-    };
-  });
-  return transactionResult;
+		if (schedule.availableSlots === 0) {
+			throw new AppError(
+				httpStatus.BAD_REQUEST,
+				"This Schedule is fully booked",
+			);
+		}
+		if (!schedule.doctor.consultationFee) {
+			throw new AppError(
+				httpStatus.BAD_REQUEST,
+				"Doctor has not set consultation fee",
+			);
+		}
+		const amount = schedule.doctor.consultationFee.toString();
+
+		const appointment = await tx.appointment.create({
+			data: {
+				status: AppointmentStatus.PENDING,
+				patientId: patient.id,
+				doctorId: schedule.doctor.id,
+				scheduleId: schedule.id,
+			},
+		});
+
+		const bkashIdToken = await getBkashIdToken();
+
+		if (!bkashIdToken) {
+			throw new AppError(httpStatus.BAD_GATEWAY, "Bkash id token not found");
+		}
+
+		const bkashCreatePaymentResponse = await fetch(
+			`${config.bkash_base_url}/tokenized/checkout/create`,
+			{
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Accept: "application/json",
+					Authorization: bkashIdToken,
+					"X-App-key": config.bkash_app_key,
+				},
+				body: JSON.stringify({
+					agreementID: "TokenizedMerchant01L3IKB6H1565072174986",
+					mode: "0011",
+					payerReference: user.email,
+					callbackURL: `${config.bkash_callback_url}/appointment/book-appointment/payment/callback`,
+					merchantAssociationInfo: "MI05MID54RF09123456One",
+					amount: amount,
+					currency: "BDT",
+					intent: "sale",
+					merchantInvoiceNumber: appointment.id, // appointment id
+				}),
+			},
+		);
+		const bkashCreatePaymentResult = await bkashCreatePaymentResponse.json();
+
+		// payment model create
+
+		await tx.payment.create({
+			data: {
+				merchantInvoiceNumber: bkashCreatePaymentResult.merchantInvoiceNumber,
+				appointmentId: appointment.id,
+				amount: amount,
+				gatewayResponse: bkashCreatePaymentResult,
+				bkashPaymentId: bkashCreatePaymentResult.paymentID,
+				payerReference: user.email,
+			},
+		});
+
+		console.log({ bkashCreatePaymentResult });
+
+		return {
+			paymentUrl: bkashCreatePaymentResult.bkashURL,
+		};
+	});
+	return transactionResult;
 };
 
-const payAppointment = async (payload: any, user: RequestUser) => {
-  const appointmentId = payload.appointmentId;
+const payAppointment = async (
+	payload: IPayAppointmentPayload,
+	user: RequestUser,
+) => {
+	const appointmentId = payload.appointmentId;
 
-  const existingAppointment = await prisma.appointment.findUnique({
-    where: {
-      id: appointmentId,
-    },
-  });
-  if (!existingAppointment) {
-    throw new AppError(httpStatus.NOT_FOUND, "Appointment not found");
-  }
-  if (existingAppointment.status !== AppointmentStatus.PENDING) {
-    throw new AppError(httpStatus.BAD_REQUEST, "Appointment is not pending");
-  }
-  // if(existingAppointment.status === AppointmentStatus.CANCELLED || existingAppointment.status === AppointmentStatus.ONGOING  || existingAppointment.status === AppointmentStatus.COMPLETED) {
-  //   throw new Error(`Appointment is already ${existingAppointment.status.toLowerCase()}`);
-  // }
+	const existingAppointment = await prisma.appointment.findUnique({
+		where: {
+			id: appointmentId,
+		},
+		include: {
+			schedule: {
+				include: {
+					doctor: true,
+				},
+			},
+		},
+	});
+	if (!existingAppointment) {
+		throw new AppError(httpStatus.NOT_FOUND, "Appointment not found");
+	}
+	if (existingAppointment.status !== AppointmentStatus.PENDING) {
+		throw new AppError(httpStatus.BAD_REQUEST, "Appointment is not pending");
+	}
+	// if(existingAppointment.status === AppointmentStatus.CANCELLED || existingAppointment.status === AppointmentStatus.ONGOING  || existingAppointment.status === AppointmentStatus.COMPLETED) {
+	//   throw new Error(`Appointment is already ${existingAppointment.status.toLowerCase()}`);
+	// }
 
-  const bkashIdToken = await getBkashIdToken();
+	const amount =
+		existingAppointment.schedule.doctor.consultationFee?.toString();
 
-  if (!bkashIdToken) {
-    throw new AppError(httpStatus.BAD_GATEWAY, "Bkash id token not found");
-  }
+	const bkashIdToken = await getBkashIdToken();
 
-  const bkashCreatePaymentResponse = await fetch(
-    `${config.bkash_base_url}/tokenized/checkout/create`,
-    {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "application/json",
-        Authorization: bkashIdToken,
-        "X-App-key": config.bkash_app_key,
-      },
-      body: JSON.stringify({
-        agreementID: "TokenizedMerchant01L3IKB6H1565072174986",
-        mode: "0011",
-        payerReference: user.email,
-        callbackURL: `${config.bkash_callback_url}/appointment/book-appointment/payment/callback`,
-        merchantAssociationInfo: "MI05MID54RF09123456One",
-        amount: "1200",
-        currency: "BDT",
-        intent: "sale",
-        merchantInvoiceNumber: existingAppointment.id, // appointment id
-      }),
-    },
-  );
-  const bkashCreatePaymentResult = await bkashCreatePaymentResponse.json();
+	if (!bkashIdToken) {
+		throw new AppError(httpStatus.BAD_GATEWAY, "Bkash id token not found");
+	}
 
-  await prisma.payment.update({
-    where: {
-      appointmentId: existingAppointment.id,
-    },
-    data: {
-      merchantInvoiceNumber: bkashCreatePaymentResult.merchantInvoiceNumber,
-      amount: "1200",
-      gatewayResponse: bkashCreatePaymentResult,
-      bkashPaymentId: bkashCreatePaymentResult.paymentID,
-      payerReference: user.email,
-    },
-  });
-  return {
-    paymentUrl: bkashCreatePaymentResult.bkashURL,
-  };
+	const bkashCreatePaymentResponse = await fetch(
+		`${config.bkash_base_url}/tokenized/checkout/create`,
+		{
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Accept: "application/json",
+				Authorization: bkashIdToken,
+				"X-App-key": config.bkash_app_key,
+			},
+			body: JSON.stringify({
+				agreementID: "TokenizedMerchant01L3IKB6H1565072174986",
+				mode: "0011",
+				payerReference: user.email,
+				callbackURL: `${config.bkash_callback_url}/appointment/book-appointment/payment/callback`,
+				merchantAssociationInfo: "MI05MID54RF09123456One",
+				amount: amount,
+				currency: "BDT",
+				intent: "sale",
+				merchantInvoiceNumber: existingAppointment.id, // appointment id
+			}),
+		},
+	);
+	const bkashCreatePaymentResult = await bkashCreatePaymentResponse.json();
+
+	await prisma.payment.update({
+		where: {
+			appointmentId: existingAppointment.id,
+		},
+		data: {
+			merchantInvoiceNumber: bkashCreatePaymentResult.merchantInvoiceNumber,
+			amount: amount,
+			gatewayResponse: bkashCreatePaymentResult,
+			bkashPaymentId: bkashCreatePaymentResult.paymentID,
+			payerReference: user.email,
+		},
+	});
+	return {
+		paymentUrl: bkashCreatePaymentResult.bkashURL,
+	};
 };
 
 const bookAppointmentPaymentCallback = async (
-  query: Record<string, unknown>,
+	query: Record<string, unknown>,
 ) => {
-  // Implementation for handling the payment callback
+	// Implementation for handling the payment callback
 
-  const transactionResult = await prisma.$transaction(async (tx) => {
-    const paymentID = query.paymentID as string;
-    if (!paymentID) {
-      throw new AppError(httpStatus.BAD_REQUEST, "Payment ID not found in the callback query");
-    }
-    const status = query.status as string;
-    if (!status) {
-      throw new AppError(httpStatus.BAD_REQUEST, "Payment status not found in the callback query");
-    }
+	const transactionResult = await prisma.$transaction(async (tx) => {
+		const paymentID = query.paymentID as string;
+		if (!paymentID) {
+			throw new AppError(
+				httpStatus.BAD_REQUEST,
+				"Payment ID not found in the callback query",
+			);
+		}
+		const status = query.status as string;
+		if (!status) {
+			throw new AppError(
+				httpStatus.BAD_REQUEST,
+				"Payment status not found in the callback query",
+			);
+		}
 
-    const bkashIdToken = await getBkashIdToken();
-    if (!bkashIdToken) {
-      throw new AppError(httpStatus.BAD_GATEWAY, "Bkash id token not found");
-    }
+		const bkashIdToken = await getBkashIdToken();
+		if (!bkashIdToken) {
+			throw new AppError(httpStatus.BAD_GATEWAY, "Bkash id token not found");
+		}
 
-    const executedPaymentResponse = await fetch(
-      `${config.bkash_base_url}/tokenized/checkout/execute`,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Accept: "application/json",
-          Authorization: bkashIdToken,
-          "X-App-key": config.bkash_app_key,
-        },
-        body: JSON.stringify({
-          paymentID: paymentID,
-        }),
-      },
-    );
+		const executedPaymentResponse = await fetch(
+			`${config.bkash_base_url}/tokenized/checkout/execute`,
+			{
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Accept: "application/json",
+					Authorization: bkashIdToken,
+					"X-App-key": config.bkash_app_key,
+				},
+				body: JSON.stringify({
+					paymentID: paymentID,
+				}),
+			},
+		);
 
-    const executedPaymentResult = await executedPaymentResponse.json();
+		const executedPaymentResult = await executedPaymentResponse.json();
 
-    if (status === "success") {
-      await tx.appointment.update({
-        where: {
-          id: executedPaymentResult.merchantInvoiceNumber,
-        },
-        data: {
-          status: AppointmentStatus.CONFIRMED,
-        },
-      });
+		if (status === "success") {
+			const appointment = await prisma.appointment.findUnique({
+				where: {
+					id: executedPaymentResult.merchantInvoiceNumber,
+				},
+				include: {
+					schedule: true,
+					patient: true,
+					doctor: true,
+				},
+			});
+			if (!appointment?.schedule.availableSlots) {
+				throw new AppError(httpStatus.NOT_FOUND, "Not available slot");
+			}
+			const newAvailableSlots = appointment?.schedule.availableSlots - 1;
+			const alreadyBookedSlots =
+				appointment.schedule.totalSlots - appointment.schedule.availableSlots;
 
-      await tx.payment.update({
-        where: {
-          appointmentId: executedPaymentResult.merchantInvoiceNumber,
-          bkashPaymentId: paymentID,
-        },
-        data: {
-          status: PaymentStatus.PAID,
-          bkashTrxId: executedPaymentResult.trxID,
-          paidAt: executedPaymentResult.paymentExecuteTime,
-          gatewayResponse: executedPaymentResult,
-        },
-      });
-      return {
-        redirectUrl: `${config.frontend_url}/dashboard/my-appointments?status=success`,
-      };
-    } else if (status === "failure") {
-      await tx.payment.update({
-        where: {
-          bkashPaymentId: paymentID,
-        },
-        data: {
-          status: PaymentStatus.FAILED,
+			const serialNumber = alreadyBookedSlots + 1;
 
-          gatewayResponse: executedPaymentResult,
-        },
-      });
-      return {
-        redirectUrl: `${config.frontend_url}/dashboard/my-appointments?status=failure`,
-      };
-    } else if (status === "cancel") {
-      await tx.payment.update({
-        where: {
-          bkashPaymentId: paymentID,
-        },
-        data: {
-          status: PaymentStatus.CANCELED,
+			const joiningTime = addMinutes(
+				appointment.schedule.startDateTime,
+				(serialNumber - 1) * 20,
+			);
 
-          gatewayResponse: executedPaymentResult,
-        },
-      });
-      return {
-        redirectUrl: `${config.frontend_url}/dashboard/my-appointments?status=cancel`,
-      };
-    } else {
-      return {
-        redirectUrl: `${config.frontend_url}/dashboard/my-appointments?error=payment-failed=cancel`,
-      };
-    }
-  });
-  return transactionResult;
+			if (!appointment) {
+				throw new AppError(httpStatus.NOT_FOUND, " Appointment not found");
+			}
+			await tx.appointment.update({
+				where: {
+					id: executedPaymentResult.merchantInvoiceNumber,
+				},
+				data: {
+					status: AppointmentStatus.CONFIRMED,
+					joiningTime,
+					serialNumber,
+				},
+			});
+			await prisma.schedule.update({
+				where: { id: appointment.schedule.id },
+				data: {
+					availableSlots: newAvailableSlots,
+				},
+			});
+
+			await tx.payment.update({
+				where: {
+					appointmentId: executedPaymentResult.merchantInvoiceNumber,
+					bkashPaymentId: paymentID,
+				},
+				data: {
+					status: PaymentStatus.PAID,
+					bkashTrxId: executedPaymentResult.trxID,
+					paidAt: executedPaymentResult.paymentExecuteTime,
+					gatewayResponse: executedPaymentResult,
+				},
+			});
+
+			const pdfDocument = new PDFDocument({ margin: 50 });
+
+			const pdfChunks: Buffer[] = [];
+			pdfDocument.on("data", (chunk) => {
+				pdfChunks.push(chunk);
+			});
+			const pdfReadyPromise = new Promise<Buffer>((resolve) => {
+				pdfDocument.on("end", () => {
+					resolve(Buffer.concat(pdfChunks));
+				});
+			});
+
+			pdfDocument
+				.fontSize(20)
+				.text("PH Healthcare System", { align: "center" });
+			pdfDocument.fontSize(14).text("Appointment Invoice", { align: "center" });
+			pdfDocument.moveDown(2);
+
+			pdfDocument
+				.fontSize(12)
+				.text(`Patient Name: ${appointment.patient?.name}`);
+			pdfDocument.text(`Patient Email: ${appointment.patient?.email}`);
+			pdfDocument.moveDown();
+
+			pdfDocument.text(`Doctor Name: ${appointment.doctor?.name}`);
+			pdfDocument.text(`Specialization: ${appointment.doctor?.specialization}`);
+			pdfDocument.moveDown();
+
+			pdfDocument.text(
+				`Appointment Date: ${appointment.schedule.startDateTime.toDateString()}`,
+			);
+			pdfDocument.text(`Your Joining Time: ${joiningTime.toString()}`);
+			pdfDocument.text(`Your Serial Number: ${serialNumber}`);
+			pdfDocument.text(`Meeting Link: ${appointment.schedule.meetingLink}`);
+			pdfDocument.moveDown();
+
+			pdfDocument.text(`Amount Paid: ${executedPaymentResult.amount} BDT`);
+			pdfDocument.text(`Payment Method: bKash`);
+			pdfDocument.text(`Transaction Id: ${executedPaymentResult.trxID}`);
+			pdfDocument.text(`Paid At: ${executedPaymentResult.paymentExecuteTime}`);
+
+			pdfDocument.end();
+
+			const pdfBuffer = await pdfReadyPromise;
+
+			await transporter.sendMail({
+				from: config.email_sender,
+				to: appointment.patient.email,
+				subject: "Your Appointment Invoice - PH Healthcare System",
+				text: "Thank you for booking an appointment. Please find your invoice attached.",
+				attachments: [
+					{
+						filename: "invoice.pdf",
+						content: pdfBuffer,
+					},
+				],
+			});
+
+			await transporter.sendMail({
+				from: config.email_sender,
+				to: appointment.patient.email,
+				subject: "Your Appointment Invoice - PH HealthCare System",
+				text: "Thank you for booking an appointment. Please find your invoice attached",
+			});
+			return {
+				redirectUrl: `${config.frontend_url}/dashboard/my-appointments?status=success`,
+			};
+		} else if (status === "failure") {
+			await tx.payment.update({
+				where: {
+					bkashPaymentId: paymentID,
+				},
+				data: {
+					status: PaymentStatus.FAILED,
+
+					gatewayResponse: executedPaymentResult,
+				},
+			});
+			return {
+				redirectUrl: `${config.frontend_url}/dashboard/my-appointments?status=failure`,
+			};
+		} else if (status === "cancel") {
+			await tx.payment.update({
+				where: {
+					bkashPaymentId: paymentID,
+				},
+				data: {
+					status: PaymentStatus.CANCELED,
+
+					gatewayResponse: executedPaymentResult,
+				},
+			});
+			return {
+				redirectUrl: `${config.frontend_url}/dashboard/my-appointments?status=cancel`,
+			};
+		} else {
+			return {
+				redirectUrl: `${config.frontend_url}/dashboard/my-appointments?error=payment-failed=cancel`,
+			};
+		}
+	});
+	return transactionResult;
 };
 
-const cancelAppointment = async (payload: any) => {
-  
-  const transactionResult = await prisma.$transaction(async (tx) => {
-    const appointmentId = payload.appointmentId;
-  const existingAppointment = await tx.appointment.findUnique({
-    where: {
-      id: appointmentId,
-    },
-    include: {
-      payment: true,
-    },
-  });
-  if (!existingAppointment) {
-    throw new AppError(httpStatus.NOT_FOUND, "Appointment not found");
-  }
-  if (
-    existingAppointment.status === AppointmentStatus.ONGOING ||
-    existingAppointment.status === AppointmentStatus.COMPLETED
-  ) {
-    throw new AppError(
-      httpStatus.BAD_REQUEST,
-      `Appointment is already ${existingAppointment.status.toLowerCase()}`,
-    );
-  }
-  if (existingAppointment.status === AppointmentStatus.CANCELLED) {
-    throw new AppError(
-      httpStatus.BAD_REQUEST,
-      `Appointment is already ${existingAppointment.status.toLowerCase()}`,
-    );
-  }
+const cancelAppointment = async (
+	payload: ICancelAppointmentPayload,
+	user: RequestUser,
+) => {
+	const transactionResult = await prisma.$transaction(async (tx) => {
+		const appointmentId = payload.appointmentId;
+		const existingAppointment = await tx.appointment.findUnique({
+			where: {
+				id: appointmentId,
+				patient: {
+					email: user.email,
+				},
+			},
+			include: {
+				payment: true,
+				schedule: true,
+			},
+		});
+		if (!existingAppointment) {
+			throw new AppError(httpStatus.NOT_FOUND, "Appointment not found");
+		}
+		if (
+			existingAppointment.status === AppointmentStatus.ONGOING ||
+			existingAppointment.status === AppointmentStatus.COMPLETED
+		) {
+			throw new AppError(
+				httpStatus.BAD_REQUEST,
+				`Appointment is already ${existingAppointment.status.toLowerCase()}`,
+			);
+		}
+		if (existingAppointment.status === AppointmentStatus.CANCELLED) {
+			throw new AppError(
+				httpStatus.BAD_REQUEST,
+				`Appointment is already ${existingAppointment.status.toLowerCase()}`,
+			);
+		}
 
-  const updatedAppointment = await tx.appointment.update({
-    where: {
-      id: appointmentId,
-    },
-    data: {
-      status: AppointmentStatus.CANCELLED,
-    },
-  });
+		const updatedAppointment = await tx.appointment.update({
+			where: {
+				id: appointmentId,
+			},
+			data: {
+				status: AppointmentStatus.CANCELLED,
+			},
+		});
+		await prisma.schedule.update({
+			where: {
+				id: existingAppointment.schedule.id,
+			},
+			data: {
+				availableSlots: { increment: 1 },
+			},
+		});
 
-  const bkashIdToken = await getBkashIdToken();
+		// refund process
 
-  if (!bkashIdToken) {
-    throw new AppError(httpStatus.BAD_GATEWAY, "Bkash id token not found");
-  }
+		const now = new Date();
+		const startDateTime = existingAppointment.schedule.startDateTime;
+		const refundCutOffTime = subHours(startDateTime, 1);
+		const isEligibleForRefund = isBefore(now, refundCutOffTime);
+		if (isEligibleForRefund) {
+			const bkashIdToken = await getBkashIdToken();
 
-  const bkashRefundPaymentResponse = await fetch(
-    `${config.bkash_base_url}/tokenized/checkout/payment/refund`,
-    {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "application/json",
-        Authorization: bkashIdToken,
-        "X-App-key": config.bkash_app_key,
-      },
-      body: JSON.stringify({
-        paymentID: existingAppointment.payment?.bkashPaymentId,
-        trxID: existingAppointment.payment?.bkashTrxId,
-        amount: existingAppointment.payment?.amount.toString(),
-        sku : "Appointment Cancellation",
-        reason: "Patient requested cancellation",
-      }),
-    },
-  );
-  const bkashRefundPaymentResult = await bkashRefundPaymentResponse.json();
+			if (!bkashIdToken) {
+				throw new AppError(httpStatus.BAD_GATEWAY, "Bkash id token not found");
+			}
 
-  const updatedPayment = await tx.payment.update({
-    where: {
-      appointmentId: existingAppointment.id, 
-    },
-    data: {
-      refundTrxId: bkashRefundPaymentResult.refundTrxID,
-      refundedAt: bkashRefundPaymentResult.completedTime,
-      refundAmount: bkashRefundPaymentResult.amount,
-      refundReason: "Patient requested cancellation",
-      status: PaymentStatus.REFUNDED,
-      gatewayResponse: bkashRefundPaymentResult,
-    },
-  })
-  return {
-    appointment: updatedAppointment,
-    payment: updatedPayment,
-  };
-});
-return transactionResult;
-}
+			const bkashRefundPaymentResponse = await fetch(
+				`${config.bkash_base_url}/tokenized/checkout/payment/refund`,
+				{
+					method: "POST",
+					headers: {
+						"Content-Type": "application/json",
+						Accept: "application/json",
+						Authorization: bkashIdToken,
+						"X-App-key": config.bkash_app_key,
+					},
+					body: JSON.stringify({
+						paymentID: existingAppointment.payment?.bkashPaymentId,
+						trxID: existingAppointment.payment?.bkashTrxId,
+						amount: existingAppointment.payment?.amount.toString(),
+						sku: "Appointment Cancellation",
+						reason: "Patient requested cancellation",
+					}),
+				},
+			);
+			const bkashRefundPaymentResult = await bkashRefundPaymentResponse.json();
+
+			await tx.payment.update({
+				where: {
+					appointmentId: existingAppointment.id,
+				},
+				data: {
+					refundTrxId: bkashRefundPaymentResult.refundTrxID,
+					refundedAt: bkashRefundPaymentResult.completedTime,
+					refundAmount: bkashRefundPaymentResult.amount,
+					refundReason: "Patient requested cancellation",
+					status: PaymentStatus.REFUNDED,
+					gatewayResponse: bkashRefundPaymentResult,
+				},
+			});
+		}
+		const newPaymentInfo = await prisma.payment.findUnique({
+			where: {
+				appointmentId: existingAppointment.id,
+			},
+		});
+
+		return {
+			appointment: updatedAppointment,
+			payment: newPaymentInfo,
+		};
+	});
+	return transactionResult;
+};
+
+const updateAppointmentStatus = async (
+	appointmentId: string,
+	payload: IUpdateAppointmentStatusPayload,
+	user: RequestUser,
+) => {
+	const doctor = await prisma.doctor.findUnique({
+		where: {
+			userId: user.userId,
+		},
+	});
+	if (!doctor) {
+		throw new AppError(httpStatus.NOT_FOUND, "Doctor Profile not Found");
+	}
+	const appointment = await prisma.appointment.findUnique({
+		where: { id: appointmentId, doctorId: doctor.id },
+	});
+	if (!appointment) {
+		throw new AppError(httpStatus.NOT_FOUND, "Appointment Not Found");
+	}
+
+	if (appointment.status === AppointmentStatus.COMPLETED) {
+		throw new AppError(
+			httpStatus.FORBIDDEN,
+			"Appointment is already completed",
+		);
+	}
+	if (appointment.status === AppointmentStatus.CANCELLED) {
+		throw new AppError(
+			httpStatus.FORBIDDEN,
+			"Appointment is already cancelled",
+		);
+	}
+	if (appointment.status === AppointmentStatus.PENDING) {
+		throw new AppError(
+			httpStatus.FORBIDDEN,
+			"Appointment is Pending. You can change the status after appointment is confirmed",
+		);
+	}
+	if (appointment.status === AppointmentStatus.CONFIRMED) {
+		if (payload.status !== "ONGOING") {
+			throw new AppError(
+				httpStatus.BAD_REQUEST,
+				"Appointment can only be updated to ONGOING from CONFIRMED",
+			);
+		}
+
+		await prisma.appointment.update({
+			where: {
+				id: appointment.id,
+			},
+			data: {
+				status: AppointmentStatus.ONGOING,
+			},
+		});
+	}
+	if (appointment.status === AppointmentStatus.ONGOING) {
+		if (payload.status !== "COMPLETED") {
+			throw new AppError(
+				httpStatus.FORBIDDEN,
+				"Ongoing APpointment must be Completed At First",
+			);
+		}
+		await prisma.appointment.update({
+			where: {
+				id: appointment.id,
+			},
+			data: {
+				status: AppointmentStatus.COMPLETED,
+			},
+		});
+	}
+	const updatedAppointment = await prisma.appointment.findUnique({
+		where: {
+			id: appointment.id,
+		},
+	});
+	return updatedAppointment;
+};
+const getMyAppointments = async (query: IQuery, user: RequestUser) => {
+	const limit = query.limit ? Number(query.limit) : 10;
+	const page = query.page ? Number(query.page) : 1;
+	const skip = (page - 1) * limit;
+	const sortBy = query.sortBy ? query.sortBy : "createdAt";
+	const sortOrder = query.sortOrder ? query.sortOrder : "desc";
+
+	const patient = await prisma.patient.findUnique({
+		where: { userId: user.userId },
+	});
+
+	if (!patient) {
+		throw new AppError(httpStatus.NOT_FOUND, "Patient Profile Not Found");
+	}
+
+	const andConditions: AppointmentWhereInput[] = [
+		{
+			patientId: patient.id,
+		},
+	];
+
+	if (query.status) {
+		andConditions.push({ status: query.status });
+	}
+
+	const appointments = await prisma.appointment.findMany({
+		where: { AND: andConditions },
+		take: limit,
+		skip,
+		orderBy: { [sortBy]: sortOrder },
+		include: {
+			doctor: { select: { id: true, name: true, specialization: true } },
+			schedule: true,
+			payment: true,
+		},
+	});
+
+	const total = await prisma.appointment.count({
+		where: { AND: andConditions },
+	});
+
+	return {
+		data: appointments,
+		meta: {
+			page,
+			limit,
+			total,
+			totalPages: Math.ceil(total / limit),
+		},
+	};
+};
+
+//doctor appointments
+const getDoctorAppointments = async (query: IQuery, user: RequestUser) => {
+	const limit = query.limit ? Number(query.limit) : 10;
+	const page = query.page ? Number(query.page) : 1;
+	const skip = (page - 1) * limit;
+	const sortBy = query.sortBy ? query.sortBy : "createdAt";
+	const sortOrder = query.sortOrder ? query.sortOrder : "desc";
+
+	const doctor = await prisma.doctor.findUnique({
+		where: { userId: user.userId },
+	});
+
+	if (!doctor) {
+		throw new AppError(httpStatus.NOT_FOUND, "Doctor Profile Not Found");
+	}
+
+	const andConditions: AppointmentWhereInput[] = [
+		{
+			doctorId: doctor.id,
+		},
+	];
+
+	if (query.status) {
+		andConditions.push({ status: query.status });
+	}
+
+	const appointments = await prisma.appointment.findMany({
+		where: { AND: andConditions },
+		take: limit,
+		skip,
+		orderBy: { [sortBy]: sortOrder },
+		include: {
+			patient: {
+				select: { id: true, name: true, email: true, contactNumber: true },
+			},
+			schedule: true,
+			payment: true,
+		},
+	});
+
+	const total = await prisma.appointment.count({
+		where: { AND: andConditions },
+	});
+
+	return {
+		data: appointments,
+		meta: {
+			page,
+			limit,
+			total,
+			totalPages: Math.ceil(total / limit),
+		},
+	};
+};
+
+//admin super admin
+const getAllAppointments = async (query: IQuery) => {
+	const limit = query.limit ? Number(query.limit) : 10;
+	const page = query.page ? Number(query.page) : 1;
+	const skip = (page - 1) * limit;
+	const sortBy = query.sortBy ? query.sortBy : "createdAt";
+	const sortOrder = query.sortOrder ? query.sortOrder : "desc";
+
+	const andConditions: AppointmentWhereInput[] = [];
+
+	if (query.status) {
+		andConditions.push({ status: query.status });
+	}
+
+	if (query.doctorId) {
+		andConditions.push({ doctorId: query.doctorId });
+	}
+
+	if (query.patientId) {
+		andConditions.push({ patientId: query.patientId });
+	}
+
+	if (query.doctorEmail) {
+		andConditions.push({
+			doctor: {
+				email: query.doctorEmail,
+			},
+		});
+	}
+	if (query.patientEmail) {
+		andConditions.push({
+			patient: {
+				email: query.patientEmail,
+			},
+		});
+	}
+
+	const appointments = await prisma.appointment.findMany({
+		where: { AND: andConditions },
+		take: limit,
+		skip,
+		orderBy: { [sortBy]: sortOrder },
+		include: {
+			patient: { select: { id: true, name: true, email: true } },
+			doctor: { select: { id: true, name: true, specialization: true } },
+			schedule: true,
+			payment: true,
+		},
+	});
+
+	const total = await prisma.appointment.count({
+		where: { AND: andConditions },
+	});
+
+	return {
+		data: appointments,
+		meta: {
+			page,
+			limit,
+			total,
+			totalPages: Math.ceil(total / limit),
+		},
+	};
+};
+
+// for all loggedin user
+const getSingleAppointment = async (
+	appointmentId: string,
+	user: RequestUser,
+) => {
+	const appointment = await prisma.appointment.findUnique({
+		where: { id: appointmentId },
+		include: {
+			patient: { select: { id: true, name: true, email: true, userId: true } },
+			doctor: {
+				select: { id: true, name: true, specialization: true, userId: true },
+			},
+			schedule: true,
+			payment: true,
+		},
+	});
+
+	if (!appointment) {
+		throw new AppError(httpStatus.NOT_FOUND, "Appointment Not Found");
+	}
+
+	if (user.role === Role.PATIENT) {
+		if (appointment.patient.userId !== user.userId) {
+			throw new AppError(
+				httpStatus.FORBIDDEN,
+				"You Are Not Allowed To View This Appointment",
+			);
+		}
+	}
+	if (user.role === Role.DOCTOR) {
+		if (appointment.doctor.userId !== user.userId) {
+			throw new AppError(
+				httpStatus.FORBIDDEN,
+				"You Are Not Allowed To View This Appointment",
+			);
+		}
+	}
+
+	return appointment;
+};
+
 export const AppointmentService = {
-  bookAppointment,
-  bookAppointmentPaymentCallback,
-  payAppointment,
-  cancelAppointment
+	bookAppointment,
+	bookAppointmentPaymentCallback,
+	payAppointment,
+	cancelAppointment,
+	updateAppointmentStatus,
+	getMyAppointments,
+	getDoctorAppointments,
+	getAllAppointments,
+	getSingleAppointment,
 };

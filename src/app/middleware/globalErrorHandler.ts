@@ -47,11 +47,10 @@ export const globalErrorHandler = async (
 	} else if (err instanceof Prisma.PrismaClientUnknownRequestError) {
 		statusCode = httpStatus.INTERNAL_SERVER_ERROR;
 		errorMessage = "Error occurred during query execution";
-	} else if(err instanceof AppError){
+	} else if (err instanceof AppError) {
 		statusCode = err.statusCode;
 		errorMessage = err.message;
-	}
-	 else if (err instanceof Error) {
+	} else if (err instanceof Error) {
 		errorMessage = err.message;
 	}
 

@@ -14,7 +14,10 @@ export const validateRequest = (zodSchema: z.ZodObject) => {
 			const errorMessage = result.error.issues
 				.map((issue: any) => issue.message)
 				.join(", ");
-			throw new AppError(httpStatus.BAD_REQUEST, errorMessage || "Validation failed");
+			throw new AppError(
+				httpStatus.BAD_REQUEST,
+				errorMessage || "Validation failed",
+			);
 		}
 		req.body = result.data;
 

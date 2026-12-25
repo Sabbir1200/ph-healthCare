@@ -17,7 +17,7 @@ const registerPatient = catchAsync(async (req: Request, res: Response) => {
 	//     throw new Error(errorMessage);
 	// }
 
-	  await AuthService.registerPatient(payload);
+	await AuthService.registerPatient(payload);
 
 	// const { accessToken, refreshToken, user, patient } = result;
 
@@ -44,9 +44,7 @@ const registerPatient = catchAsync(async (req: Request, res: Response) => {
 const verifyPatientEmail = catchAsync(async (req: Request, res: Response) => {
 	const payload = req.body;
 
-	
-
-	const result =  await AuthService.verifyPatientEmail(payload);
+	const result = await AuthService.verifyPatientEmail(payload);
 
 	const { accessToken, refreshToken, user, patient } = result;
 
@@ -71,7 +69,7 @@ const verifyPatientEmail = catchAsync(async (req: Request, res: Response) => {
 			accessToken,
 			refreshToken,
 			user,
-			patient
+			patient,
 		},
 	});
 });
@@ -109,7 +107,10 @@ const getMe = catchAsync(async (req: Request, res: Response) => {
 	const user = req.user as unknown as IRequestUser;
 
 	if (!user) {
-		throw new AppError(httpStatus.UNAUTHORIZED, "User information is missing in the request");
+		throw new AppError(
+			httpStatus.UNAUTHORIZED,
+			"User information is missing in the request",
+		);
 	}
 
 	const result = await AuthService.getMe(user);
@@ -164,7 +165,7 @@ const forgotPassword = catchAsync(async (req: Request, res: Response) => {
 });
 const resetPassword = catchAsync(async (req: Request, res: Response) => {
 	const payload = req.body;
-	 await AuthService.resetPassword(payload);
+	await AuthService.resetPassword(payload);
 
 	sendResponse(res, {
 		statusCode: httpStatus.OK,
